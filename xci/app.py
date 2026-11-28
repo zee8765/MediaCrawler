@@ -1,48 +1,57 @@
 import streamlit as st
 import pandas as pd
-import io
-st.set_page_config(page_title="小红书资产反向指数",layout="wide")
-st.title("小红书资产反向指数")
-st.caption("研究原型｜仅使用授权真实样本｜非投资建议")
-assets=["黄金","白银","A股","沪深300","恒生科技","纳斯达克100","标普500","比特币"]
-cols=["date","asset","notes","bullish","bearish","fomo","interactions"]
-st.download_button("下载数据录入模板",pd.DataFrame(columns=cols).to_csv(index=False).encode("utf-8-sig"),"xci_template.csv")
-f=st.file_uploader("上传每日资产汇总 CSV",type="csv")
-if not f:
-    st.info("尚未接入真实数据源，暂无指数。请上传授权采集的每日汇总数据。")
-    st.stop()
-try:
-    d=pd.read_csv(f)
-    d=d[cols].copy()
-    d["date"]=pd.to_datetime(d.date,errors="raise").dt.normalize()
-    for c in cols[2:]:
-        d[c]=pd.to_numeric(d[c],errors="raise")
-    if d.isna().any().any() or (d[cols[2:]]<0).any().any() or (d.notes<=0).any() or ((d.bullish+d.bearish)>d.notes).any() or (d.fomo>d.notes).any() or d.duplicated(["date","asset"]).any():
-        raise ValueError("存在缺失、负值、重复日期资产或情绪计数超出样本量")
-except Exception as e:
-    st.error(str(e))
-    st.stop()
-d=d[d.asset.isin(assets)].sort_values("date")
-d["看涨净比例"]=(d.bullish-d.bearish)/d.notes
-d["追涨比例"]=d.fomo/d.notes
-d["互动均值"]=d.interactions/d.notes
-def calc(g):
-    g=g.sort_values("date").set_index("date")
-    for c in ["notes","互动均值","看涨净比例","追涨比例"]:
-        g[c+"_p"]=g[c].rolling("365D",min_periods=30).rank(pct=True)*100
-    g["热度"]=.6*g.notes_p+.4*g["互动均值_p"]
-    g["反向指数"]=100-(.15*g.notes_p+.10*g["互动均值_p"]+.50*g["看涨净比例_p"]+.25*g["追涨比例_p"])
-    return g.reset_index()
-if d.empty:
-    st.warning("没有匹配的资产")
-    st.stop()
-out=pd.concat([calc(g) for _,g in d.groupby("asset")],ignore_index=True)
-latest=out.sort_values("date").groupby("asset").tail(1).sort_values("反向指数")
-st.dataframe(latest[["asset","date","notes","热度","反向指数","看涨净比例","追涨比例"]],hide_index=True)
-a=st.selectbox("选择资产",sorted(out.asset.unique()))
+import urllib.parse as u
+import urllib.request as req
+import xml.etree.ElementTree as ET
+st.set_page_config(page_title="全网资产搜索热度",layout="wide")
+st.title("全网资产搜索热度")
+st.caption("免费查询｜不计算反向指数｜不使用模拟数据")
+assets=["黄金","白银","A股","沪深300","恒生科技","纳斯达克100","标普500","比特币","半导体","人工智能"]
+a=st.selectbox("资产",assets)
+q=st.text_input("搜索关键词",a)
 days=st.selectbox("时间范围",[7,30,90,180,365],index=2)
-g=out[out.asset==a].set_index("date")
-g=g[g.index>=g.index.max()-pd.Timedelta(days=days-1)]
-st.line_chart(g[["热度","反向指数"]])
-st.caption("至少30个有效日才计算；365日滚动百分位。权重未经回测。样本口径须一致；缺失不填零。热度与方向分开显示。")
-st.download_button("导出指数",out.to_csv(index=False).encode("utf-8-sig"),"xci_results.csv")
+geo=st.selectbox("Google 地区",["全球","香港","台湾","美国"])
+g={"全球":"","香港":"HK","台湾":"TW","美国":"US"}[geo]
+url="https://trends.google.com/trends/explore?"+u.urlencode({"q":q,"date":f"today {days}-d" if days in [7,30,90] else "today 12-m" if days==365 else (pd.Timestamp.today().normalize()-pd.Timedelta(days=179)).strftime("%Y-%m-%d")+" "+pd.Timestamp.today().strftime("%Y-%m-%d"),"geo":g})
+# Google accepts custom dates for arbitrary windows.
+url="https://trends.google.com/trends/explore?"+u.urlencode({"q":q,"date":(pd.Timestamp.today().normalize()-pd.Timedelta(days=days-1)).strftime("%Y-%m-%d")+" "+pd.Timestamp.today().strftime("%Y-%m-%d"),"geo":g})
+st.link_button("查看 Google 真实历史搜索热度",url)
+st.caption("Google 官方网页提供相对搜索热度，0–100，不是搜索次数。")
+st.subheader("各平台查询")
+for name,link,desc in [
+("小红书","https://www.xiaohongshu.com/search_result?"+u.urlencode({"keyword":q}),"笔记搜索；无已验证免费历史搜索指数接口"),
+("百度指数","https://index.baidu.com/","官方指数查询，关键词权限可能受限"),
+("抖音","https://trendinsight.oceanengine.com/","巨量算数入口，可能需要登录"),
+("微信","https://weixin.qq.com/","在微信内搜索「微信指数」，输入关键词；综合热度不是搜索次数"),
+("微博","https://s.weibo.com/weibo?"+u.urlencode({"q":q}),"公开讨论搜索，不等于搜索量")]:
+    st.link_button(name,link)
+    st.caption(desc)
+st.subheader("Google 实时热搜（独立数据）")
+region=st.selectbox("热搜地区",["HK","TW","US","JP"])
+@st.cache_data(ttl=3600)
+def rss(region):
+    with req.urlopen("https://trends.google.com/trending/rss?geo="+region,timeout=15) as r:
+        root=ET.fromstring(r.read())
+    return [{"热搜词":i.findtext("title"),"近似搜索量":i.findtext("{https://trends.google.com/trending/rss}approx_traffic") or i.findtext("{https://trends.google.com/trends/trendingsearches/daily}approx_traffic") or "未提供","发布时间":i.findtext("pubDate")} for i in root.findall("./channel/item")]
+try:
+    rows=rss(region)
+    if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
+    else: st.info("当前没有返回热搜条目")
+except Exception:
+    st.warning("实时热搜暂时无法连接，未填充虚假数据。")
+st.caption("实时热搜不是指定资产的历史搜索量；未上榜不代表零搜索。缓存一小时，打开网页时刷新。")
+with st.expander("可选：导入已获取的真实历史指数"):
+    st.caption("CSV字段：date,platform,keyword,value。仅比较同平台同口径的历史变化。")
+    f=st.file_uploader("历史数据 CSV",type="csv")
+    if f:
+        try:
+            d=pd.read_csv(f)
+            d=d[["date","platform","keyword","value"]].copy()
+            d.date=pd.to_datetime(d.date,errors="raise")
+            d.value=pd.to_numeric(d.value,errors="raise")
+            d=d[(d.keyword==q)&(d.date>=pd.Timestamp.today().normalize()-pd.Timedelta(days=days-1))]
+            for p,h in d.groupby("platform"):
+                st.write(p)
+                st.line_chart(h.sort_values("date").set_index("date").value)
+            if d.empty: st.info("所选关键词和时间范围无数据")
+        except Exception as e: st.error(str(e))
