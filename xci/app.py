@@ -2,56 +2,56 @@ import streamlit as st
 import pandas as pd
 import urllib.parse as u
 import urllib.request as req
-import xml.etree.ElementTree as ET
-st.set_page_config(page_title="全网资产搜索热度",layout="wide")
-st.title("全网资产搜索热度")
-st.caption("免费查询｜不计算反向指数｜不使用模拟数据")
+import json
+st.set_page_config(page_title="资产搜索热度监测",layout="wide")
+st.title("资产搜索热度监测")
+st.caption("Google Trends 相对搜索热度｜免费实验接口｜非实际搜索次数")
 assets=["黄金","白银","A股","沪深300","恒生科技","纳斯达克100","标普500","比特币","半导体","人工智能"]
-a=st.selectbox("资产",assets)
-q=st.text_input("搜索关键词",a)
 days=st.selectbox("时间范围",[7,30,90,180,365],index=2)
-geo=st.selectbox("Google 地区",["全球","香港","台湾","美国"])
+geo=st.selectbox("地区",["全球","香港","台湾","美国"])
 g={"全球":"","香港":"HK","台湾":"TW","美国":"US"}[geo]
-url="https://trends.google.com/trends/explore?"+u.urlencode({"q":q,"date":f"today {days}-d" if days in [7,30,90] else "today 12-m" if days==365 else (pd.Timestamp.today().normalize()-pd.Timedelta(days=179)).strftime("%Y-%m-%d")+" "+pd.Timestamp.today().strftime("%Y-%m-%d"),"geo":g})
-# Google accepts custom dates for arbitrary windows.
-url="https://trends.google.com/trends/explore?"+u.urlencode({"q":q,"date":(pd.Timestamp.today().normalize()-pd.Timedelta(days=days-1)).strftime("%Y-%m-%d")+" "+pd.Timestamp.today().strftime("%Y-%m-%d"),"geo":g})
-st.link_button("查看 Google 真实历史搜索热度",url)
-st.caption("Google 官方网页提供相对搜索热度，0–100，不是搜索次数。")
-st.subheader("各平台查询")
-for name,link,desc in [
-("小红书","https://www.xiaohongshu.com/search_result?"+u.urlencode({"keyword":q}),"笔记搜索；无已验证免费历史搜索指数接口"),
-("百度指数","https://index.baidu.com/","官方指数查询，关键词权限可能受限"),
-("抖音","https://trendinsight.oceanengine.com/","巨量算数入口，可能需要登录"),
-("微信","https://weixin.qq.com/","在微信内搜索「微信指数」，输入关键词；综合热度不是搜索次数"),
-("微博","https://s.weibo.com/weibo?"+u.urlencode({"q":q}),"公开讨论搜索，不等于搜索量")]:
-    st.link_button(name,link)
-    st.caption(desc)
-st.subheader("Google 实时热搜（独立数据）")
-region=st.selectbox("热搜地区",["HK","TW","US","JP"])
-@st.cache_data(ttl=3600)
-def rss(region):
-    with req.urlopen("https://trends.google.com/trending/rss?geo="+region,timeout=15) as r:
-        root=ET.fromstring(r.read())
-    return [{"热搜词":i.findtext("title"),"近似搜索量":i.findtext("{https://trends.google.com/trending/rss}approx_traffic") or i.findtext("{https://trends.google.com/trends/trendingsearches/daily}approx_traffic") or "未提供","发布时间":i.findtext("pubDate")} for i in root.findall("./channel/item")]
+end=pd.Timestamp.now(tz="UTC").date()
+start=end-pd.Timedelta(days=days-1)
+period=f"{start} {end}"
+group=st.radio("显示方式",["单个资产","多资产比较"],horizontal=True)
+if group=="单个资产":
+    a=st.selectbox("资产",assets)
+    terms=[st.text_input("关键词",a)]
+else:
+    terms=st.multiselect("选择资产（最多5个，同一尺度）",assets,default=assets[:5],max_selections=5)
+terms=[x.strip() for x in terms if x.strip()]
+if not terms: st.stop()
+base="https://trends.google.com/trends/api/"
+def get_json(endpoint,params):
+    url=base+endpoint+"?"+u.urlencode(params)
+    with req.urlopen(url,timeout=20) as r:
+        s=r.read().decode("utf-8")
+    return json.loads(s[s.index("{"):])
+@st.cache_data(ttl=21600,show_spinner=False)
+def trends(terms,period,geo):
+    payload={"comparisonItem":[{"keyword":x,"geo":geo,"time":period} for x in terms],"category":0,"property":""}
+    data=get_json("explore",{"hl":"en-US","tz":0,"req":json.dumps(payload)})
+    w=next(x for x in data["widgets"] if x["id"]=="TIMESERIES")
+    result=get_json("widgetdata/multiline",{"hl":"en-US","tz":0,"req":json.dumps(w["request"]),"token":w["token"]})
+    rows=[]
+    for item in result["default"]["timelineData"]:
+        if item.get("isPartial"): continue
+        values=item["value"]
+        valid=item.get("hasData",[True]*len(terms))
+        rows.append({"日期":pd.to_datetime(int(item["time"]),unit="s"),**{k:v if ok else None for k,v,ok in zip(terms,values,valid)}})
+    if not rows: raise ValueError("无历史数据")
+    return pd.DataFrame(rows).set_index("日期")
 try:
-    rows=rss(region)
-    if rows: st.dataframe(pd.DataFrame(rows),hide_index=True)
-    else: st.info("当前没有返回热搜条目")
+    with st.spinner("获取真实搜索趋势…"):
+        d=trends(tuple(terms),period,g)
+    st.line_chart(d)
+    st.dataframe(d.tail(10),use_container_width=True)
+    st.download_button("下载历史数据",d.to_csv().encode("utf-8-sig"),"google_trends.csv")
+    st.caption("同一次查询中的关键词共享0–100尺度；不同查询不可直接比较。最近未完成周期不显示。")
 except Exception:
-    st.warning("实时热搜暂时无法连接，未填充虚假数据。")
-st.caption("实时热搜不是指定资产的历史搜索量；未上榜不代表零搜索。缓存一小时，打开网页时刷新。")
-with st.expander("可选：导入已获取的真实历史指数"):
-    st.caption("CSV字段：date,platform,keyword,value。仅比较同平台同口径的历史变化。")
-    f=st.file_uploader("历史数据 CSV",type="csv")
-    if f:
-        try:
-            d=pd.read_csv(f)
-            d=d[["date","platform","keyword","value"]].copy()
-            d.date=pd.to_datetime(d.date,errors="raise")
-            d.value=pd.to_numeric(d.value,errors="raise")
-            d=d[(d.keyword==q)&(d.date>=pd.Timestamp.today().normalize()-pd.Timedelta(days=days-1))]
-            for p,h in d.groupby("platform"):
-                st.write(p)
-                st.line_chart(h.sort_values("date").set_index("date").value)
-            if d.empty: st.info("所选关键词和时间范围无数据")
-        except Exception as e: st.error(str(e))
+    st.warning("Google 免费网页接口暂时无法返回数据，可能是接口限制或网络问题。没有生成模拟曲线。")
+url="https://trends.google.com/trends/explore?"+u.urlencode({"q":",".join(terms),"date":period,"geo":g})
+st.link_button("Google 官方趋势（备用查询）",url)
+st.caption("数据按访问触发获取，成功结果缓存6小时；不是后台每日定时采集。")
+st.subheader("其他平台")
+st.info("小红书、百度、微信、抖音、微博：尚无经过验证的免费历史搜索数据接口，暂不展示曲线。")
